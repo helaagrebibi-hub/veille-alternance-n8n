@@ -1,0 +1,611 @@
+{
+  "name": "Veille alternance hebdo (Gemini gratuit)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 20 * * 1"
+            }
+          ]
+        }
+      },
+      "id": "14296177-2c08-5cc3-b879-126b3dd08c4c",
+      "name": "Chaque lundi 20h",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "467746fa-7441-5dd4-98cc-45d88bd3b1dd",
+      "name": "Tester maintenant",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 100,
+        "simple": false,
+        "filters": {
+          "q": "label:alertes-alternance newer_than:15d"
+        },
+        "options": {}
+      },
+      "id": "89626c4b-64b1-518d-90cf-1de8f45b03ee",
+      "name": "Lire les alertes Gmail",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        260,
+        120
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Repère les offres dans les emails d'alerte (LinkedIn, Indeed, Welcome to the Jungle, JobTeaser, Orange).\n// Si un email ne contient aucun lien reconnu, il est listé à part dans le récapitulatif.\nconst offres = [];\nconst nonLus = [];\nconst reponses = [];\nconst erreurs = [];\n\nconst dec = s => { try { return decodeURIComponent(s); } catch (e) { return s; } };\nconst ent = s => (s || '')\n  .replace(/&nbsp;|&#160;/g, ' ').replace(/&amp;/g, '&').replace(/&#39;|&rsquo;|&#8217;/g, \"'\")\n  .replace(/&quot;/g, '\"').replace(/&lt;/g, '<').replace(/&gt;/g, '>')\n  .replace(/&eacute;/g, 'é').replace(/&egrave;/g, 'è').replace(/&agrave;/g, 'à').replace(/&ccedil;/g, 'ç');\nconst propre = s => ent((s || '').replace(/<style[\\s\\S]*?<\\/style>/gi, ' ').replace(/<[^>]+>/g, ' ')).replace(/\\s+/g, ' ').trim();\nconst generique = /^(voir|postuler|apply|view|see|en savoir|découvrir|decouvrir|plus d|candidater|consulter|afficher|show|unsubscribe|se désabonner|gérer|manage|modifier)/i;\n\nconst motifs = [\n  { source: 'LinkedIn', re: /linkedin\\.com\\/(?:comm\\/)?jobs\\/view\\/(?:[^\\/?\"'\\s]*-)?(\\d{6,})/i,\n    url: m => 'https://www.linkedin.com/jobs/view/' + m[1], id: m => 'li-' + m[1] },\n  { source: 'Indeed', re: /indeed\\.[a-z.]+\\/[^\"'\\s<>]*?[?&](?:jk|vjk)=([a-f0-9]{16})/i,\n    url: m => 'https://fr.indeed.com/viewjob?jk=' + m[1], id: m => 'in-' + m[1] },\n  { source: 'Welcome to the Jungle', re: /welcometothejungle\\.com\\/(?:fr|en)\\/companies\\/([^\\/?\"'\\s<>]+)\\/jobs\\/([^\\/?\"'\\s<>#]+)/i,\n    url: m => `https://www.welcometothejungle.com/fr/companies/${m[1]}/jobs/${m[2]}`, id: m => 'wttj-' + m[1] + '-' + m[2] },\n  // garde le sous-domaine de l'école (ex. cyu.jobteaser.com) pour que le lien ouvre ton Career Center\n  { source: 'JobTeaser', re: /((?:[a-z0-9-]+\\.)?jobteaser\\.com)\\/(?:[a-z]{2}\\/)?job-offers\\/([a-z0-9-]{10,})/i,\n    url: m => 'https://' + m[1] + '/fr/job-offers/' + m[2], id: m => 'jt-' + m[2].slice(0, 36) },\n  { source: 'Hellowork', re: /hellowork\\.com\\/fr-fr\\/emplois?\\/(\\d{5,})\\.html/i,\n    url: m => 'https://www.hellowork.com/fr-fr/emplois/' + m[1] + '.html', id: m => 'hw-' + m[1] },\n  { source: 'Orange', re: /(?:[a-z0-9-]+\\.)*orange\\.(?:jobs|com)\\/[^\"'\\s<>]*(?:offer|offre|job|emploi)[^\"'\\s<>]*/i,\n    url: m => 'https://' + m[0], id: m => 'or-' + m[0].replace(/^.*?\\//, '').slice(0, 120) },\n];\n\nfor (const item of $input.all()) {\n  const j = item.json || {};\n  if (j.error) { erreurs.push('Gmail : ' + String(j.error.message || JSON.stringify(j.error)).slice(0, 200)); continue; }\n  if (!j.id && !j.html && !j.text) continue; // aucun email trouvé cette semaine\n  const html = j.html || j.textAsHtml || '';\n  const sujet = j.subject || '(sans objet)';\n  const expediteur = (j.from && (j.from.text || (j.from.value && j.from.value[0] && j.from.value[0].address))) || '';\n  const parId = {};\n\n  const liens = [];\n  const reA = /<a\\b[^>]*?href\\s*=\\s*[\"']([^\"']+)[\"'][^>]*>([\\s\\S]*?)<\\/a>/gi;\n  let a;\n  while ((a = reA.exec(html)) !== null) {\n    // texte qui suit le lien (entreprise, lieu...), jusqu'au lien suivant seulement\n    let suite = html.slice(reA.lastIndex, reA.lastIndex + 800);\n    const prochain = suite.search(/<a\\b/i);\n    if (prochain >= 0) suite = suite.slice(0, prochain);\n    const apres = propre(suite).slice(0, 220);\n    liens.push({ href: a[1], texte: propre(a[2]), apres });\n  }\n  if (liens.length === 0) {\n    const txt = j.text || '';\n    const reU = /https?:\\/\\/[^\\s<>\"')\\]]+/g;\n    let u;\n    while ((u = reU.exec(txt)) !== null) {\n      const avant = txt.slice(Math.max(0, u.index - 160), u.index).split('\\n').map(s => s.trim()).filter(Boolean).pop() || '';\n      liens.push({ href: u[0], texte: avant, apres: txt.slice(reU.lastIndex, reU.lastIndex + 220).replace(/\\s+/g, ' ') });\n    }\n  }\n\n  for (const l of liens) {\n    const h = dec(dec(ent(l.href)));\n    for (const mo of motifs) {\n      const m = h.match(mo.re);\n      if (!m) continue;\n      const id = mo.id(m);\n      const titreOk = l.texte && l.texte.length >= 4 && l.texte.length <= 160 && !generique.test(l.texte);\n      if (!parId[id]) {\n        parId[id] = { source: mo.source, id, titre: titreOk ? l.texte : '', entreprise: '', lieu: '',\n          lien: mo.url(m), texte: (titreOk ? l.texte : '') + ' \\n ' + l.apres, details: l.apres.slice(0, 160),\n          alternance: null, date: j.date || '', email: sujet };\n      } else if (titreOk && (!parId[id].titre || parId[id].titre.length < l.texte.length)) {\n        parId[id].titre = l.texte;\n        parId[id].texte = l.texte + ' \\n ' + parId[id].texte;\n      }\n      break;\n    }\n  }\n  const trouvees = Object.values(parId).map(o => ({ ...o, titre: o.titre || `Offre ${o.source} (titre non lu, voir le lien)` }));\n  if (trouvees.length === 0) {\n    const lien = j.id ? 'https://mail.google.com/mail/u/0/#all/' + j.id : '';\n    // emails de confirmation sans offre (inscription, alerte activée…) : ignorés\n    if (/est maintenant active|officiellement des n[ôo]tres|compl[ée]tez vos informations|bienvenue|confirm(ez|ation) (de )?(votre|ton) (adresse|e-?mail|alerte)/i.test(sujet)) continue;\n    // réponses des recruteurs : signalées à part\n    if (/r[ée]ponse|candidature|entretien|application/i.test(sujet)) { reponses.push({ sujet, expediteur, lien }); continue; }\n    nonLus.push({ sujet, expediteur, lien, date: j.date || '' });\n  }\n  offres.push(...trouvees);\n}\nreturn [{ json: { offres, erreurs, nonLus, reponses } }];\n"
+      },
+      "id": "b70e3ccc-6bf2-51a3-a71e-fcfbfefb86f9",
+      "name": "Extraire les offres des emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Métiers recherchés dans La Bonne Alternance (une requête par code ROME).\n// L'API ne cherche pas par mots-clés mais par code métier ROME (référentiel France Travail).\n// Liste des codes : https://candidat.francetravail.fr/metierscope (cherche un métier, le code est affiché).\nconst metiers = [\n  { profil: 'Audit IT / conseil',  rome: 'M1806', libelle: 'Conseil et maîtrise d\\'ouvrage en systèmes d\\'information (AMOA, consultant SI)' },\n  { profil: 'Audit IT / conseil',  rome: 'M1202', libelle: 'Audit et contrôle comptables et financiers' },\n  { profil: 'Audit IT / conseil',  rome: 'M1402', libelle: 'Conseil en organisation et management d\\'entreprise' },\n  { profil: 'Cyber / support / infra', rome: 'M1802', libelle: 'Expertise et support en systèmes d\\'information (cyber, support, sécurité)' },\n  { profil: 'Cyber / support / infra', rome: 'M1801', libelle: 'Administration de systèmes d\\'information' },\n  { profil: 'Cyber / support / infra', rome: 'M1810', libelle: 'Production et exploitation de systèmes d\\'information' },\n  { profil: 'Support IT',          rome: 'I1401', libelle: 'Maintenance informatique et bureautique (technicien support)' },\n  { profil: 'Chef de projet SI',   rome: 'M1803', libelle: 'Direction des systèmes d\\'information (chef de projet SI)' },\n  { profil: 'Data / compliance',   rome: 'M1403', libelle: 'Études et prospectives socio-économiques (data analyst)' },\n  { profil: 'Data / compliance',   rome: 'M1204', libelle: 'Contrôle de gestion (reporting, BI)' },\n  // Codes ROME 4.0 plus précis (data, BI, cybersécurité). Si l'un d'eux est refusé par l'API, une ligne rouge l'indiquera dans l'email : supprime-le simplement.\n  { profil: 'Data / compliance',   rome: 'M1419', libelle: 'Data analyst' },\n  { profil: 'Data / compliance',   rome: 'M1405', libelle: 'Data scientist' },\n  { profil: 'Data / compliance',   rome: 'M1811', libelle: 'Data engineer' },\n  { profil: 'Data / compliance',   rome: 'M1851', libelle: 'Analyste décisionnel (Business Intelligence)' },\n  { profil: 'Data / compliance',   rome: 'M1872', libelle: 'Consultant décisionnel (Business Intelligence)' },\n  { profil: 'Cyber / CSIRT',       rome: 'M1883', libelle: 'Analyste SOC' },\n  { profil: 'Cyber / CSIRT',       rome: 'M1844', libelle: 'Analyste en cybersécurité' },\n  { profil: 'Cyber / CSIRT',       rome: 'M1856', libelle: 'Expert en cybersécurité' },\n  { profil: 'Cyber / CSIRT',       rome: 'M1817', libelle: 'Administrateur sécurité informatique' },\n  { profil: 'Cyber / CSIRT',       rome: 'M1819', libelle: 'Ingénieur sécurité informatique' },\n  { profil: 'Cyber / CSIRT',       rome: 'M1812', libelle: 'Responsable de la sécurité des SI (RSSI)' },\n];\n// Île-de-France : Paris, 77, 78, 91, 92, 93, 94, 95. Niveau visé : 7 (bac+5 / ingénieur), plus les offres sans niveau précisé.\nconst departements = ['75', '77', '78', '91', '92', '93', '94', '95'];\nconst base = 'https://api.apprentissage.beta.gouv.fr/api/job/v1/search';\nreturn metiers.map(m => ({ json: {\n  ...m,\n  url: `${base}?romes=${m.rome}&target_diploma_level=7&` + departements.map(d => 'departements=' + d).join('&'),\n} }));\n"
+      },
+      "id": "58239d8b-7893-51d7-8f1e-2a6bb41c0303",
+      "name": "Métiers La Bonne Alternance",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1200
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "a948a4b7-ec01-51c0-9aa7-8ad51ffd6269",
+      "name": "API La Bonne Alternance",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        440
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Transforme les réponses de La Bonne Alternance en une liste d'offres.\n// L'API donne le statut, la date d'expiration et souvent la date de début : on s'en sert directement.\nconst requetes = $('Métiers La Bonne Alternance').all();\nconst offres = [];\nconst erreurs = [];\nconst maintenant = Date.now();\nconst SEPT_2027 = Date.UTC(2027, 8, 1);\n$input.all().forEach((item, i) => {\n  const j = item.json || {};\n  const r = (requetes[i] && requetes[i].json) || {};\n  if (j.error || (!j.jobs && (j.message || j.statusCode))) {\n    const msg = j.error ? (j.error.message || JSON.stringify(j.error)) : (j.message || JSON.stringify(j));\n    erreurs.push(`La Bonne Alternance (${r.rome || '?'}) : ${String(msg).slice(0, 200)}`);\n    return;\n  }\n  for (const o of (j.jobs || [])) {\n    const id = (o.identifier && (o.identifier.id || o.identifier.partner_job_id)) || '';\n    const offer = o.offer || {};\n    const c = o.contract || {};\n    const wp = o.workplace || {};\n    const pub = offer.publication || {};\n    const expiree = (offer.status && offer.status !== 'Active') || (pub.expiration && Date.parse(pub.expiration) < maintenant);\n    let debutApi = null;\n    if (c.start_type === 'des_que_possible' && !c.start_is_flexible) debutApi = 'avant';\n    else if (c.start) {\n      const t = Date.parse(c.start);\n      if (t >= SEPT_2027 - 15 * 864e5) debutApi = 'ok';           // septembre 2027 ou après\n      else if (!c.start_is_flexible) debutApi = 'avant';\n    }\n    const adresse = (wp.location && wp.location.address) || '';\n    const cp = (adresse.match(/\\b(7[5-8]|9[1-5])\\d{3}\\b.*$/) || [adresse])[0];\n    offres.push({\n      source: 'La Bonne Alternance' + (o.identifier && o.identifier.partner_label ? ' / ' + o.identifier.partner_label : ''),\n      id: 'lba-' + id,\n      titre: offer.title || '',\n      entreprise: wp.brand || wp.name || wp.legal_name || '',\n      lieu: cp,\n      lien: (o.apply && o.apply.url) || '',\n      texte: [offer.title, offer.description].filter(Boolean).join(' \\n '),\n      details: (Array.isArray(c.type) ? c.type.join(', ') : ''),\n      // l'API indique le type de contrat : on écarte tout ce qui n'est ni apprentissage ni contrat pro\n      alternance: !Array.isArray(c.type) || c.type.length === 0 || c.type.some(t => /apprenti|profession/i.test(String(t))),\n      expiree: !!expiree,\n      debutApi,\n      debutDate: c.start || '',\n      date: pub.creation || '',\n    });\n  }\n});\nreturn [{ json: { offres, erreurs, nonLus: [] } }];\n"
+      },
+      "id": "b9299981-08ca-5216-b3e1-b8f931d4f94d",
+      "name": "Lire les offres La Bonne Alternance",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        740,
+        440
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "bade0fa4-869a-5999-9f65-2c402d612309",
+      "name": "Regrouper les sources",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2.1,
+      "position": [
+        980,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "veille_offres",
+        "columns": {
+          "column": [
+            {
+              "name": "cle",
+              "type": "string"
+            },
+            {
+              "name": "cle_titre",
+              "type": "string"
+            },
+            {
+              "name": "titre",
+              "type": "string"
+            },
+            {
+              "name": "entreprise",
+              "type": "string"
+            },
+            {
+              "name": "source",
+              "type": "string"
+            },
+            {
+              "name": "lien",
+              "type": "string"
+            },
+            {
+              "name": "profil",
+              "type": "string"
+            },
+            {
+              "name": "debut",
+              "type": "string"
+            },
+            {
+              "name": "date_cloture",
+              "type": "string"
+            },
+            {
+              "name": "statut",
+              "type": "string"
+            },
+            {
+              "name": "note",
+              "type": "string"
+            },
+            {
+              "name": "premiere_vue",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      },
+      "id": "8be91681-1095-53b7-ad95-6304cc77007f",
+      "name": "Créer la table historique (si besoin)",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1220,
+        280
+      ],
+      "executeOnce": true,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "veille_offres"
+        },
+        "returnAll": true
+      },
+      "id": "59816565-0aa7-57fb-b5a5-eeb65a4d2f1e",
+      "name": "Lire historique",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1460,
+        280
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Filtre, dédoublonne et classe les offres (l'email est composé plus loin, après l'avis de Gemini).\n// ---- Réglages ----\nconst DEBUT_VISE = { annee: 2027, mois: 9 };   // septembre 2027\n\nconst toutes = [], erreurs = [], nonLus = [], reponses = [];\nfor (const it of $('Regrouper les sources').all()) {\n  const j = it.json || {};\n  (j.offres || []).forEach(o => toutes.push(o));\n  (j.erreurs || []).forEach(e => erreurs.push(e));\n  (j.nonLus || []).forEach(e => nonLus.push(e));\n  (j.reponses || []).forEach(e => reponses.push(e));\n}\n\nconst MOIS = { janvier: 1, janv: 1, 'février': 2, fevrier: 2, 'févr': 2, mars: 3, avril: 4, mai: 5, juin: 6, juillet: 7,\n  'août': 8, aout: 8, septembre: 9, sept: 9, octobre: 10, novembre: 11, 'décembre': 12, decembre: 12,\n  january: 1, february: 2, march: 3, april: 4, june: 6, july: 7, august: 8, september: 9, october: 10, november: 11, december: 12 };\nconst NOMS_MOIS = Object.keys(MOIS).sort((a, b) => b.length - a.length).join('|');\n\nfunction datesDans(s, avecAnneeSeule) {\n  const d = [];\n  let m;\n  const reJMA = /\\b(\\d{1,2})[\\/.-](\\d{1,2})[\\/.-](20\\d{2})\\b/g;\n  while ((m = reJMA.exec(s))) d.push({ a: +m[3], m: +m[2] });\n  const reMA = /(?<![\\d\\/.-])(\\d{1,2})[\\/.-](20\\d{2})\\b/g;\n  while ((m = reMA.exec(s))) if (+m[1] >= 1 && +m[1] <= 12) d.push({ a: +m[2], m: +m[1] });\n  const reNom = new RegExp(`(?:^|[^a-zà-ü])(${NOMS_MOIS})\\\\.?\\\\s*(?:de\\\\s+|d')?(20\\\\d{2})\\\\b`, 'g');\n  while ((m = reNom.exec(s))) d.push({ a: +m[2], m: MOIS[m[1]] });\n  const reRentree = /rentr[ée]e(?:\\s+scolaire)?\\s*(?:de\\s+)?(20\\d{2})/g;\n  while ((m = reRentree.exec(s))) d.push({ a: +m[1], m: 9 });\n  if (avecAnneeSeule) {\n    // dans un titre, « 2026 » seul veut dire que l'offre démarre avant septembre 2027\n    const reA = /\\b(20\\d{2})\\b/g;\n    while ((m = reA.exec(s))) if (+m[1] <= DEBUT_VISE.annee - 1) d.push({ a: +m[1], m: 12 });\n  }\n  return d;\n}\n\n// Renvoie 'ok' (début sept. 2027 ou après), 'avant' (début clairement plus tôt) ou 'inconnu'.\nfunction debut(titre, texte) {\n  const t = (texte || '').toLowerCase().replace(/\\s+/g, ' ');\n  const ti = (titre || '').toLowerCase();\n  const dates = datesDans(ti, true);\n  const reCtx = /(début|debut|démarr\\w*|demarr\\w*|commenc\\w*|à partir d\\w*|a partir d\\w*|dès le|rentrée|rentree|prise de poste|start\\w*|à pourvoir|a pourvoir|disponibilité|date d'entrée)[^.;!?\\n]{0,60}/g;\n  let m;\n  while ((m = reCtx.exec(t))) dates.push(...datesDans(m[0], false));\n  const vise = DEBUT_VISE.annee * 12 + DEBUT_VISE.mois;\n  if (dates.some(x => x.a * 12 + x.m >= vise)) return 'ok';\n  if (dates.length) return 'avant';\n  if (/(démarrage|prise de poste|début)\\s+(immédiat|imm[ée]diatement|dès que possible|asap)|poste à pourvoir (immédiatement|dès que possible|asap)|\\basap\\b|démarrage dès maintenant/.test(t + ' ' + ti)) return 'avant';\n  return 'inconnu';\n}\n\n// Profil : décidé uniquement sur l'intitulé du poste (la description parle souvent de « data » ou d'« audit » pour tout et n'importe quoi).\nconst PROFILS = [\n  ['Audit IT', /audit|contr[ôo]le interne|risques? (it|si|informatique|cyber)|itgc|\\bsox\\b/i],\n  ['Cyber / CSIRT', /cyber|csirt|\\bcert\\b|\\bsoc\\b|s[ée]curit[ée] (informatique|des syst[èe]mes|des si|si\\b|it\\b|op[ée]rationnelle)|\\bssi\\b|\\brssi\\b|pentest|iso ?27001|\\biam\\b|\\bgrc\\b|forensi/i],\n  ['Compliance / data', /\\bdata\\b|donn[ée]es|\\bbi\\b|business intelligence|power ?bi|analytics|conformit|compliance|reporting/i],\n  ['Automatisation / IA', /automatisation|\\brpa\\b|power (platform|automate|apps)|intelligence artificielle|\\bia\\b|\\bai\\b|machine learning|uipath|low[- ]?code/i],\n  ['Support IT', /support|helpdesk|help desk|service desk|technicien|it ops|poste de travail|administrat\\w* (syst|r[ée]seau|informatique)|infrastructure|exploitation/i],\n  ['Chef de projet SI', /chef(fe)? de projet|charg[ée]e? de projet|project manager|\\bamoa\\b|\\bmoa\\b|business analyst|\\bpmo\\b|product owner|consultant|fonctionnel/i],\n];\nfunction profil(o) {\n  for (const [nom, re] of PROFILS) if (re.test(o.titre)) return nom;\n  return 'Autres pistes (informatique)';\n}\n\n// Filtre « informatique » : l'intitulé doit contenir un mot du domaine IT, sinon l'offre est écartée.\nconst TITRE_IT = /informati|administrat\\w* (syst|r[ée]seau)|ing[ée]nieur (syst|r[ée]seau)|\\b(it|si|ssi|dsi|soc|bi|erp|crm|sap|ia|ai|rpa|amoa|moa|pmo|grc|iam|itgc|cert|csirt|rssi|sql|tic)\\b|syst[eè]mes? d.information|r[ée]seaux?|cloud|num[ée]rique|\\bdata\\b|donn[ée]es|cyber|s[ée]curit[ée] (informatique|des syst[eè]mes|it\\b|si\\b|op[ée]rationnelle)|logiciel|software|\\btech\\b|technolog|infrastructure|t[ée]l[ée]com|intelligence artificielle|machine learning|automatisation|power ?(bi|platform|apps|automate)|business intelligence|business analyst|product owner|scrum|helpdesk|help desk|service desk|support (it|informatique|utilisateurs?|applicatif|technique|syst)|technicien (informatique|support|r[ée]seau|syst|helpdesk)|technico|fonctionnel|applicati|iso ?27001|salesforce|servicenow|python|analytics|digital|transformation/i;\n// Métiers à écarter même s'ils contiennent « digital » ou « data » de façon secondaire.\nconst HORS_IT = /marketing|commercial|vente|communication|community manager|graphis|ressources humaines|\\brh\\b|comptab|\\bpaie\\b|juridique|\\bachats?\\b|logistique|supply|financ|contr[ôo]le(ur|use)? de gestion|accessibilit/i;\nconst IT_FORT = /informati|\\b(it|si|dsi|bi|erp|sap)\\b|cyber|\\bdata\\b|donn[ée]es|syst[eè]mes? d.information|power ?bi|business intelligence|r[ée]seau|cloud|logiciel/i;\nconst estIT = t => TITRE_IT.test(t) && !(HORS_IT.test(t) && !IT_FORT.test(t));\nconst decEnt = s => String(s || '').replace(/&amp;/g, '&').replace(/&#39;|&apos;/g, \"'\").replace(/&quot;/g, '\"').replace(/&lt;/g, '<').replace(/&gt;/g, '>');\n\nconst DEV = /\\b(d[ée]veloppeu[rs]e?|developer|software engineer|full[- ]?stack|front[- ]?end|back[- ]?end|devops|int[ée]grateur web)\\b/i;\n// Écoles et organismes de formation qui publient des « offres » pour recruter des élèves.\nconst ECOLES = /(galileo|iscod|insiac|kaischool|kaischool|\\bstudi\\b|ironhack|openclassrooms|ipssi|my ?digital ?school|digital campus|hexagone|wild code|\\bcfa\\b|[ée]cole|school|academy|acad[ée]mie|institut de formation|organisme de formation|sup de vinci|\\bepsi\\b|\\bwis\\b|esiee[- ]it|\\bitic\\b|\\baston\\b|\\bipi\\b|\\biris\\b|pigier|ascencia|estiam|guardia|oteria|ifocop|simplon|diginamic|m2i formation|aftec|formasup|\\bf2i\\b|3w academy|jedha|o.clock|le wagon|datascientest|studialis|coll[èe]ge de paris|\\bescen\\b|\\biscom\\b|\\biia\\b|\\bpsb\\b|nextformation|\\bigs\\b|\\bisitech\\b|\\bena\\b formation|\\bcesi\\b|\\bestiam\\b|efficom|ecole-it|\\bit[- ]akademy|formation en alternance chez nous)/i;\n// Indices dans l'intitulé : niveau de diplôme entre parenthèses, titres RNCP (« Expert en… », « Manager en… », « Mastère »).\nconst TITRE_ECOLE = /\\(\\s*bac\\s*\\+\\s*\\d\\s*\\)|\\b(expert|manager|concepteur)\\s*\\(?e?\\)?\\s+en\\s+(?!alternance|apprentissage|contrat|charge)|^\\s*((alternance|alternant\\(?e?\\)?|apprenti\\(?e?\\)?)\\s*[-–:]?\\s*)?(responsable|d[ée]veloppeur|administrateur|technicien|chef de projet)\\s+en\\s+(?!alternance|apprentissage|contrat|charge)|\\bmast[èe]re\\b|\\btitre rncp\\b|\\bformation (gratuite|financ[ée]e|dipl[ôo]mante)\\b|\\bcursus\\b/i;\nconst EXPIREE = /(offre (expir[ée]e|pourvue|cl[ôo]tur[ée]e)|n'est plus disponible|plus en ligne|no longer accepting|position (has been )?filled)/i;\nconst PAS_ALTERNANCE = /\\b(stage|stagiaire|internship|intern|cdi|cdd|freelance|ind[ée]pendant|interim|int[ée]rim|full[- ]time|temps plein permanent|permanent contract)\\b/i;\nconst EST_ALTERNANCE = /altern|apprenti|apprentice|work[- ]?study|contrat pro|professionnalisation/i;\n\nconst norm = s => (s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')\n  .replace(/\\((h|f)\\/(h|f)\\)|\\b(h|f)\\/(h|f)\\b|alternance|alternant\\w*|apprenti\\w*/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();\n\n// Historique durable : la Data Table « veille_offres » (lue au début du workflow).\nlet lignes = [];\ntry {\n  const brut = $('Lire historique').all().map(i => i.json || {});\n  const err = brut.find(r => r.error);\n  if (err) erreurs.push(\"Historique : la Data Table « veille_offres » n'a pas pu être lue (\" + (err.error.message || err.error) + ')');\n  lignes = brut.filter(r => r.cle || r.cle_titre);\n} catch (e) { erreurs.push(\"Historique : la Data Table « veille_offres » n'a pas pu être lue (\" + e.message + ')'); }\nconst dejaVues = new Set();\nfor (const r of lignes) { if (r.cle) dejaVues.add(String(r.cle)); if (r.cle_titre) dejaVues.add(String(r.cle_titre)); }\nconst cleTitre = o => 't:' + norm(o.titre) + '|' + norm(o.entreprise || (o.details || '').split(/\\s[·\\-–|]\\s|,/)[0]);\n\nconst ecartees = { horsInfo: 0, avant: 0, dev: 0, ecole: 0, expiree: 0, doublon: 0, dejaVue: 0, pasAlternance: 0 };\nconst vuesCetteFois = new Set();\nconst gardees = [];\nfor (const o of toutes) {\n  o.titre = decEnt(o.titre); o.entreprise = decEnt(o.entreprise);\n  const titre = o.titre || '';\n  if (o.alternance === false) { ecartees.pasAlternance++; continue; }\n  // Offres venant des alertes email : le type de contrat est souvent écrit sous le titre (ex. « CDI » chez Indeed).\n  // On garde seulement si « alternance / apprenti… » apparaît dans le titre ou juste en dessous, et on écarte CDI, CDD, stages…\n  if (o.alternance === null) {\n    const zone = titre + ' ' + (o.details || '');\n    if (/\\b(cdi|cdd)\\b/i.test(zone) && !EST_ALTERNANCE.test(titre)) { ecartees.pasAlternance++; continue; }\n    if (!EST_ALTERNANCE.test(zone)) { ecartees.pasAlternance++; continue; }\n    if (PAS_ALTERNANCE.test(titre) && !EST_ALTERNANCE.test(titre)) { ecartees.pasAlternance++; continue; }\n  }\n  if (DEV.test(titre)) { ecartees.dev++; continue; }\n  if (ECOLES.test(o.entreprise || '') || ECOLES.test(o.details || '') || /(galileo|iscod|insiac|\\bstudi\\b|ironhack|openclassrooms|ipssi|my ?digital ?school)/i.test(titre) || TITRE_ECOLE.test(titre)) { ecartees.ecole++; continue; }\n  if (o.expiree || EXPIREE.test(o.texte || '')) { ecartees.expiree++; continue; }\n  const d = o.debutApi || debut(titre, o.texte);\n  if (d === 'avant') { ecartees.avant++; continue; }\n  const cles = [o.id];\n  if (o.titre && !/titre non lu/.test(o.titre)) cles.push(cleTitre(o));\n  if (cles.some(k => vuesCetteFois.has(k))) { ecartees.doublon++; continue; }\n  cles.forEach(k => vuesCetteFois.add(k));\n  if (cles.some(k => dejaVues.has(k))) { ecartees.dejaVue++; continue; }\n  // Les sources larges (alertes « Apprenti », métiers ROME) ramènent aussi des postes hors informatique : on les retire.\n  const titreNonLu = /titre non lu/.test(titre);\n  if (!estIT(titreNonLu ? (o.details || '') : titre) && !(titreNonLu && !o.details)) { ecartees.horsInfo++; continue; }\n  const pr = profil(o);\n  gardees.push({ ...o, debut: d, profil: pr, cles });\n}\n\n// Rappels : offres déjà repérées dont la date de clôture tombe dans les 10 prochains jours.\nconst auj = new Date(new Date().toLocaleString('en-US', { timeZone: 'Europe/Paris' })); auj.setHours(0, 0, 0, 0);\nconst rappels = [];\nfor (const r of lignes) {\n  if (!r.date_cloture || /expir/i.test(r.statut || '')) continue;\n  const d = new Date(String(r.date_cloture).slice(0, 10) + 'T00:00:00');\n  if (isNaN(d)) continue;\n  const jours = Math.round((d - auj) / 864e5);\n  if (jours >= 0 && jours <= 10) rappels.push({ titre: r.titre, entreprise: r.entreprise, lien: r.lien, date_cloture: String(r.date_cloture).slice(0, 10), jours });\n}\nrappels.sort((a, b) => a.jours - b.jours);\n\nreturn [{ json: {\n  offres: gardees.map(({ texte, ...o }) => ({ ...o, extrait: String(texte || '').replace(/\\s+/g, ' ').slice(0, 700) })),\n  ecartees, erreurs, nonLus, reponses, rappels,\n  clesConnues: [...dejaVues],\n  connues: lignes.slice(-400).map(r => [r.titre, r.entreprise].filter(Boolean).join(' | ')),\n} }];\n"
+      },
+      "id": "e83a056b-03e5-5d72-a7db-ba6278ecb590",
+      "name": "Filtrer et dédoublonner",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1700,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Prépare le message envoyé au nœud Google Gemini (offre gratuite, sans recherche web) : tri et résumé des offres collectées.\n// Le modèle se règle dans le nœud « Appeler Gemini » (gemini-3.5-flash-lite, sans Built-in Tools).\n\nconst d = $input.first().json;\nconst aujourdhui = new Date().toLocaleDateString('fr-FR', { timeZone: 'Europe/Paris', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });\n\nconst profil = `Étudiante, élève ingénieure en 1re année du cycle ingénieur Génie Informatique à CY Tech (Cergy), titulaire d'une licence en Informatique de Gestion (Business Intelligence).\nExpérience : stage de fin de licence en data / BI (pipelines ETL avec n8n, PostgreSQL, calcul de KPIs, API REST, dashboards), projets décisionnels (Python, Pandas, MongoDB, Streamlit).\nElle cherche une ALTERNANCE (apprentissage ou contrat pro) de 12 à 24 mois qui commence en SEPTEMBRE 2027, en Île-de-France (Paris, La Défense, petite et grande couronne).\nDomaines visés : tout l'informatique sauf le développement logiciel pur.\n- Priorité haute : data / BI / aide à la décision, automatisation (RPA, Power Platform, IA appliquée), audit IT, conseil tech / risk.\n- Priorité moyenne : cybersécurité (GRC, ISO 27001, SOC, IAM, CSIRT), support IT / IT ops, chef de projet SI, AMOA / business analyst.\nÀ exclure : postes « développeur », « software engineer », full-stack, front/back ; stages, CDI, CDD, freelance ; offres hors Île-de-France ;\nannonces d'écoles ou d'organismes de formation qui recrutent des élèves (ISCOD, INSIAC, Kaischool, Galileo, Studi, intitulés « Expert en… (Bac+5) », « Mastère », « Titre RNCP »…).\nDate de début : écarter une offre seulement si elle indique clairement un début AVANT septembre 2027 (démarrage immédiat, 2026, janvier 2027…). Une offre sans date de début est acceptée.\nEntreprises et sites carrière qu'elle suit : EY, Deloitte, PwC, KPMG, Forvis Mazars, Capgemini / Capgemini Invent, Accenture, Sopra Steria, Wavestone, BNP Paribas, Société Générale, Crédit Agricole, BPCE / Natixis, AXA, Allianz, Orange (job.orange / orange.jobs), Thales, Airbus, SNCF, EDF, L'Oréal, LVMH, Chanel, ainsi que Welcome to the Jungle, HelloWork, APEC, L'Étudiant (jobs-stages.letudiant.fr), La Bonne Alternance.`;\n\nconst consignes = `Tu fais la veille hebdomadaire des offres d'alternance d'une étudiante. Nous sommes le ${aujourdhui}.\n\n${profil}\n\nTa mission, en deux parties (tu n'as PAS accès au web : travaille uniquement avec les offres fournies) :\n1. TRI : pour chaque offre collectée cette semaine (liste fournie, avec un id), décide si elle respecte les règles (garder = true / false), donne une note de pertinence de 0 à 10 pour son profil, le profil (Data / BI, Audit IT / conseil, Cyber, Automatisation / IA, Support IT, Chef de projet SI / AMOA, Autre), une raison courte (une phrase), la date de début si l'extrait l'indique (texte court, ex. « septembre 2027 », sinon \"\"), la date de clôture si l'extrait l'indique, et le statut : « expirée » seulement si l'extrait le dit clairement, sinon « à vérifier ». N'écarte une offre que pour une raison claire (école, CDI, stage, début avant septembre 2027, hors informatique, développement pur, hors Île-de-France).\n2. RÉSUMÉ : écris un court résumé en français (3 à 5 phrases, tutoiement), comme un message à l'étudiante : ce qu'il y a de nouveau cette semaine, les 1 à 3 offres à regarder en premier et pourquoi, et les rappels de clôture fournis s'il y en a.\nRègles de sortie : dates au format AAAA-MM-JJ quand elles sont connues, sinon \"\". N'invente aucune offre, aucun lien ni aucune date : ne propose jamais d'offre qui n'est pas dans la liste fournie.`;\n\nconst donnees = {\n  offres_collectees_cette_semaine: (d.offres || []).map(o => ({ id: o.id, titre: o.titre, entreprise: o.entreprise || '', lieu: o.lieu || '', source: o.source, lien: o.lien, extrait: o.extrait || o.details || '' })),\n  deja_connues: d.connues || [],\n  rappels_de_cloture: (d.rappels || []).map(r => `${r.titre} (${r.entreprise || '?'}) : clôture le ${r.date_cloture}`),\n};\n\nconst format = `Réponds UNIQUEMENT avec un objet JSON valide (pas de texte autour, pas de bloc de code), de cette forme :\n{\"resume\": \"…\",\n \"evaluations\": [{\"id\": \"id de l'offre collectée\", \"garder\": true, \"note\": 0, \"profil\": \"…\", \"raison\": \"…\", \"debut\": \"\", \"date_cloture\": \"\", \"statut\": \"à vérifier | expirée\"}]}\nMets une évaluation pour CHAQUE offre collectée. \"note\" est un entier de 0 à 10.`;\n\nreturn [{ json: {\n  systemMessage: consignes,\n  prompt: 'Voici les données de la semaine (JSON) :\\n' + JSON.stringify(donnees) + '\\n\\n' + format,\n  filtre: d,\n} }];\n"
+      },
+      "id": "dc910f8f-7872-566f-b954-2b3c47b88003",
+      "name": "Préparer la requête Gemini",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1940,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "text",
+        "operation": "message",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "models/gemini-3.5-flash-lite"
+        },
+        "messages": {
+          "values": [
+            {
+              "content": "={{ $json.prompt }}"
+            }
+          ]
+        },
+        "simplify": false,
+        "jsonOutput": false,
+        "builtInTools": {},
+        "options": {
+          "systemMessage": "={{ $json.systemMessage }}",
+          "maxOutputTokens": 16000
+        }
+      },
+      "id": "75d03429-2435-52c8-911b-020666a74f58",
+      "name": "Appeler Gemini",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.1,
+      "position": [
+        2180,
+        280
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Lit la réponse de Gemini et en extrait le JSON (résumé et évaluations).\nconst prec = $('Préparer la requête Gemini').first().json;\nconst r = $input.first().json || {};\nconst sortie = extra => [{ json: { filtre: prec.filtre, ia: 'Gemini', ...extra } }];\nif (r.error || !Array.isArray(r.candidates)) {\n  const e = typeof r.error === 'string' ? { message: r.error } : (r.error || {});\n  const msg = e.message || (r.promptFeedback && 'demande bloquée (' + r.promptFeedback.blockReason + ')') || 'réponse inattendue';\n  return sortie({ erreur: 'Gemini : ' + (e.status ? e.status + ' – ' : '') + msg });\n}\nconst c = r.candidates[0] || {};\nconst texte = ((c.content && c.content.parts) || []).filter(p => p.text && !p.thought).map(p => p.text).join('');\nif (!texte) return sortie({ erreur: 'Gemini : réponse vide (' + (c.finishReason || '?') + ')' });\nconst debut = texte.indexOf('{'), fin = texte.lastIndexOf('}');\ntry {\n  const resultat = JSON.parse(texte.slice(debut, fin + 1));\n  resultat.evaluations = Array.isArray(resultat.evaluations) ? resultat.evaluations : [];\n  for (const e of resultat.evaluations) { e.note = Number(e.note) || 0; e.id = String(e.id); }\n  return sortie({ resultat, modele: r.modelVersion });\n} catch (e) {\n  return sortie({ erreur: 'Gemini : réponse illisible' + (c.finishReason === 'MAX_TOKENS' ? ' (trop longue)' : '') });\n}\n"
+      },
+      "id": "80f6f18f-13dd-596e-a4c2-6fdb944c4da9",
+      "name": "Lire la réponse de Gemini",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Compose l'email du lundi : résumé et notes de Gemini + offres des alertes et de La Bonne Alternance.\nconst d = $input.first().json;\nconst f = d.filtre || {};\nconst res = d.resultat || null;\nconst IA = d.ia || 'Gemini';\nconst erreurs = [...(f.erreurs || [])];\nif (d.erreur) erreurs.push(d.erreur + ' : les offres sont envoyées sans le tri de ' + IA + '.');\nconst ecartees = { ...(f.ecartees || {}), ia: 0 };\nconst auj = new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Paris' });   // AAAA-MM-JJ\n\nconst norm = s => (s || '').toLowerCase().normalize('NFD').replace(/[\\u0300-\\u036f]/g, '')\n  .replace(/\\((h|f)\\/(h|f)\\)|\\b(h|f)\\/(h|f)\\b|alternance|alternant\\w*|apprenti\\w*/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();\nconst connues = new Set(f.clesConnues || []);\n\n// 1. Offres collectées : on applique l'avis de Gemini (note, profil, écartée ou non).\nconst avis = {};\nfor (const e of (res && res.evaluations) || []) avis[e.id] = e;\nconst retenues = [], rejetees = [];\nfor (const o of f.offres || []) {\n  const e = avis[o.id];\n  if (e && (!e.garder || e.statut === 'expirée')) { rejetees.push({ ...o, raison: e.raison }); ecartees.ia++; continue; }\n  retenues.push({ ...o, note: e ? e.note : null, profil: (e && e.profil) || o.profil, raison: e ? e.raison : '',\n    debutTxt: (e && e.debut) || '', statut: e ? e.statut : '', date_cloture: (e && e.date_cloture) || '' });\n}\n// ---- Mise en forme ----\nconst esc = s => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\nconst dateFr = new Date().toLocaleDateString('fr-FR', { timeZone: 'Europe/Paris', day: 'numeric', month: 'long', year: 'numeric' });\nconst pastille = (txt, fond, coul) => `<span style=\"background:${fond};color:${coul};padding:1px 6px;border-radius:8px;font-size:12px\">${esc(txt)}</span>`;\nconst ligne = o => {\n  const b = [];\n  if (o.note != null) b.push(pastille(o.note + '/10', o.note >= 8 ? '#e3f5e8' : o.note >= 5 ? '#fff4d6' : '#f1f1f1', o.note >= 8 ? '#17663a' : o.note >= 5 ? '#8a5a00' : '#666'));\n  if (o.debut === 'ok' || /2027/.test(o.debutTxt || o.debut || '')) b.push(pastille('début ' + (o.debutTxt || 'sept. 2027'), '#e3f5e8', '#17663a'));\n  else b.push(pastille(o.debutTxt ? 'début ' + o.debutTxt : 'début non précisé', '#f1f1f1', '#666'));\n  if (o.date_cloture) b.push(pastille('clôture ' + o.date_cloture, '#fde8e8', '#a11'));\n  if (o.statut === 'à vérifier') b.push(pastille('statut à vérifier', '#f1f1f1', '#666'));\n  const infos = [o.entreprise, o.lieu, o.source].filter(Boolean).map(esc).join(' · ');\n  return `<li style=\"margin:0 0 8px\"><a href=\"${esc(o.lien)}\">${esc(o.titre)}</a> ${b.join(' ')}<br><span style=\"color:#666;font-size:12px\">${infos}${o.details && !o.entreprise ? ' · ' + esc(o.details) : ''}</span>${o.raison ? `<br><span style=\"color:#444;font-size:12px\"><i>${esc(o.raison)}</i></span>` : ''}</li>`;\n};\nconst parNote = (a, b) => (b.note ?? -1) - (a.note ?? -1) || (a.debut === 'ok' ? 0 : 1) - (b.debut === 'ok' ? 0 : 1);\nconst blocProfils = liste => {\n  const groupes = {};\n  for (const o of liste) (groupes[o.profil || 'Autre'] = groupes[o.profil || 'Autre'] || []).push(o);\n  return Object.entries(groupes)\n    .sort((a, b) => Math.max(...b[1].map(o => o.note ?? -1)) - Math.max(...a[1].map(o => o.note ?? -1)))\n    .map(([p, l]) => `<h4 style=\"margin:12px 0 4px\">${esc(p)} (${l.length})</h4><ul style=\"padding-left:18px;margin:0\">${l.sort(parNote).map(ligne).join('')}</ul>`).join('');\n};\nconst titre3 = t => `<h3 style=\"margin:20px 0 6px;border-bottom:1px solid #ddd\">${t}</h3>`;\n\nlet html = `<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#222;max-width:720px\">`;\nhtml += `<h2 style=\"margin:0 0 4px\">Veille alternance du ${esc(dateFr)}</h2>`;\nhtml += `<p style=\"margin:0 0 12px;color:#555\">${retenues.length} nouvelle(s) offre(s). Début visé : septembre 2027, Île-de-France.</p>`;\nif (res && res.resume) html += `<div style=\"background:#f5f3ff;border-left:4px solid #6b5bd6;padding:10px 12px;margin:0 0 12px\">${esc(res.resume).replace(/\\n/g, '<br>')}</div>`;\nconst rappels = f.rappels || [];\nif (rappels.length) {\n  html += titre3(`Rappels : clôture bientôt (${rappels.length})`) + '<ul style=\"padding-left:18px;margin:0\">';\n  for (const r of rappels) html += `<li><a href=\"${esc(r.lien)}\">${esc(r.titre)}</a> <span style=\"color:#666;font-size:12px\">${esc(r.entreprise)}</span> ${pastille(r.jours === 0 ? \"ferme aujourd'hui\" : r.jours === 1 ? 'ferme demain' : `ferme dans ${r.jours} jours (${r.date_cloture})`, '#fde8e8', '#a11')}</li>`;\n  html += '</ul>';\n}\nif (retenues.length) html += titre3(`Tes alertes et La Bonne Alternance (${retenues.length})`) + blocProfils(retenues);\nif (!retenues.length) html += `<p>Rien de nouveau cette semaine qui respecte toutes tes règles.</p>`;\nconst lienMail = n => n.lien ? `<a href=\"${esc(n.lien)}\">${esc(n.sujet)}</a>` : esc(n.sujet);\nif ((f.reponses || []).length) {\n  html += titre3(`Réponses à tes candidatures (${f.reponses.length})`) + '<ul style=\"padding-left:18px;margin:0\">';\n  for (const n of f.reponses) html += `<li>${lienMail(n)} <span style=\"color:#666;font-size:12px\">${esc(n.expediteur)}</span></li>`;\n  html += '</ul>';\n}\nif ((f.nonLus || []).length) {\n  html += titre3(`Alertes à ouvrir à la main (${f.nonLus.length})`) + `<p style=\"margin:0 0 6px;color:#666;font-size:12px\">Le workflow n'a pas réussi à découper ces emails en offres : clique pour les ouvrir dans Gmail.</p><ul style=\"padding-left:18px;margin:0\">`;\n  for (const n of f.nonLus) html += `<li>${lienMail(n)} <span style=\"color:#666;font-size:12px\">${esc(n.expediteur)}</span></li>`;\n  html += '</ul>';\n}\nif (rejetees.length) {\n  html += `<p style=\"margin:18px 0 4px;color:#666;font-size:12px\"><b>Écartées par ${IA} (${rejetees.length})</b> : jette un œil si tu as un doute.</p><ul style=\"padding-left:18px;margin:0;font-size:12px;color:#666\">`;\n  for (const o of rejetees) html += `<li><a href=\"${esc(o.lien)}\" style=\"color:#666\">${esc(o.titre)}</a> · ${esc(o.entreprise || o.details || o.source)} : <i>${esc(o.raison)}</i></li>`;\n  html += '</ul>';\n}\nconst e = ecartees;\nconst resume = [\n  e.avant && `${e.avant} début avant sept. 2027`, e.dejaVue && `${e.dejaVue} déjà vue(s) une semaine précédente`,\n  e.doublon && `${e.doublon} doublon(s)`, e.dev && `${e.dev} poste(s) de développeur`, e.ecole && `${e.ecole} annonce(s) d'école`,\n  e.expiree && `${e.expiree} expirée(s)`, e.pasAlternance && `${e.pasAlternance} hors alternance (stages, CDI…)`,\n  e.horsInfo && `${e.horsInfo} hors informatique`, e.ia && `${e.ia} écartée(s) par ${IA}`,\n].filter(Boolean);\nhtml += `<p style=\"margin-top:20px;color:#888;font-size:12px\">Écartées : ${resume.length ? resume.join(', ') : 'aucune'}.<br>`;\nhtml += `Vérifie toujours la date de clôture sur la page de l'offre avant de candidater.</p>`;\nif (erreurs.length) html += `<p style=\"color:#b00020;font-size:12px\">Problèmes pendant la collecte :<br>${erreurs.map(esc).join('<br>')}</p>`;\nhtml += '</div>';\n\n// Lignes à enregistrer dans l'historique (Data Table « veille_offres ») : tout ce qui a été montré ou écarté par Gemini.\nconst historique = [...retenues.map(o => ({ ...o, statut: o.statut || 'envoyée' })), ...rejetees.map(o => ({ ...o, statut: 'écartée par ' + IA }))]\n  .map(o => ({\n    cle: String((o.cles && o.cles[0]) || o.id || ''), cle_titre: String((o.cles && o.cles[1]) || ''),\n    titre: String(o.titre || '').slice(0, 250), entreprise: String(o.entreprise || (o.details || '').split(/\\s[·\\-–|]\\s|,/)[0] || '').slice(0, 120), source: String(o.source || ''),\n    lien: String(o.lien || ''), profil: String(o.profil || ''), debut: String(o.debutTxt || (o.debut === 'ok' ? 'sept. 2027' : '')),\n    date_cloture: /^\\d{4}-\\d{2}-\\d{2}$/.test(o.date_cloture || '') ? o.date_cloture : '', statut: String(o.statut || ''),\n    note: o.note == null ? '' : String(o.note), premiere_vue: auj,\n  }));\n\nconst nb = retenues.length;\nreturn [{ json: { sujet: `Veille alternance : ${nb} nouvelle(s) offre(s) (${dateFr})`, html, nb, historique } }];\n"
+      },
+      "id": "068e184b-3645-552b-adf3-3e6e81d85b55",
+      "name": "Composer le récapitulatif",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2660,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "send",
+        "sendTo": "TON_ADRESSE@gmail.com",
+        "subject": "={{ $json.sujet }}",
+        "emailType": "html",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "f5f625c7-285e-57c0-a158-68e20ce13bc8",
+      "name": "Envoyer le récapitulatif",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2900,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Une ligne par offre à enregistrer dans la Data Table « veille_offres ».\nreturn ($('Composer le récapitulatif').first().json.historique || []).map(h => ({ json: h }));\n"
+      },
+      "id": "851ff540-a2b4-5dc6-8505-42c1d93642ac",
+      "name": "Préparer historique",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3140,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "veille_offres"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": []
+        },
+        "options": {}
+      },
+      "id": "d686e6e5-7158-5c39-ad8c-e0b19ae34673",
+      "name": "Enregistrer historique",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        3380,
+        280
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "content": "## Veille alternance (lundi 20h, heure de Paris)\n1. Choisis le compte Gmail dans les 2 nœuds Gmail.\n2. « API La Bonne Alternance » : identifiant Header Auth « La Bonne Alternance ».\n3. « Appeler Gemini » : identifiant « Google Gemini(PaLM) Api » avec ta clé AI Studio (gratuite).\n4. Remplace TON_ADRESSE@gmail.com dans « Envoyer le récapitulatif ».\n5. Execute workflow pour tester, puis Publish.\n\nL'historique est dans Data tables > veille_offres (créée toute seule au 1er passage).\nNe tourne que si le PC et Docker/n8n sont allumés le lundi à 20h.",
+        "height": 300,
+        "width": 460
+      },
+      "id": "fe36ca98-7886-5e55-ba4b-de74369cd593",
+      "name": "À lire d'abord",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -160
+      ]
+    }
+  ],
+  "connections": {
+    "Chaque lundi 20h": {
+      "main": [
+        [
+          {
+            "node": "Lire les alertes Gmail",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Métiers La Bonne Alternance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tester maintenant": {
+      "main": [
+        [
+          {
+            "node": "Lire les alertes Gmail",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Métiers La Bonne Alternance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire les alertes Gmail": {
+      "main": [
+        [
+          {
+            "node": "Extraire les offres des emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extraire les offres des emails": {
+      "main": [
+        [
+          {
+            "node": "Regrouper les sources",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Métiers La Bonne Alternance": {
+      "main": [
+        [
+          {
+            "node": "API La Bonne Alternance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API La Bonne Alternance": {
+      "main": [
+        [
+          {
+            "node": "Lire les offres La Bonne Alternance",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire les offres La Bonne Alternance": {
+      "main": [
+        [
+          {
+            "node": "Regrouper les sources",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Regrouper les sources": {
+      "main": [
+        [
+          {
+            "node": "Créer la table historique (si besoin)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Créer la table historique (si besoin)": {
+      "main": [
+        [
+          {
+            "node": "Lire historique",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire historique": {
+      "main": [
+        [
+          {
+            "node": "Filtrer et dédoublonner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filtrer et dédoublonner": {
+      "main": [
+        [
+          {
+            "node": "Préparer la requête Gemini",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Composer le récapitulatif": {
+      "main": [
+        [
+          {
+            "node": "Envoyer le récapitulatif",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Envoyer le récapitulatif": {
+      "main": [
+        [
+          {
+            "node": "Préparer historique",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Préparer historique": {
+      "main": [
+        [
+          {
+            "node": "Enregistrer historique",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Préparer la requête Gemini": {
+      "main": [
+        [
+          {
+            "node": "Appeler Gemini",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Appeler Gemini": {
+      "main": [
+        [
+          {
+            "node": "Lire la réponse de Gemini",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire la réponse de Gemini": {
+      "main": [
+        [
+          {
+            "node": "Composer le récapitulatif",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris",
+    "saveManualExecutions": true
+  },
+  "pinData": {}
+}
